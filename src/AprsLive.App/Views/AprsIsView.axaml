@@ -56,6 +56,8 @@
                 <TextBlock Text="{Binding FilterCentreText}" TextWrapping="Wrap" Opacity="0.7" FontSize="11" />
                 <TextBlock Text="Rayon (km)" />
                 <NumericUpDown Value="{Binding FilterRadiusKm}" Minimum="1" Maximum="9999" Width="140" HorizontalAlignment="Left" />
+                <TextBlock TextWrapping="Wrap" Opacity="0.7" FontSize="11"
+                           Text="Pris en compte tout de suite, même connecté. Les stations reçues par Internet hors de ce cercle ne sont pas affichées, et celles déjà listées en sont retirées (celles entendues en radio restent)." />
             </StackPanel>
 
             <StackPanel Orientation="Horizontal" Spacing="8">

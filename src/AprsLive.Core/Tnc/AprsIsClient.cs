@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Net.Sockets;
 using System.Text;
 using AprsLive.Core.Ax25;
@@ -22,7 +21,7 @@ public sealed class AprsIsClient : IFrameLink
     private readonly string _passcode;
     private readonly string _preferredServer;
     private readonly int _port;
-    private readonly string? _filter;
+    private string? _filter;
 
     private TcpClient? _client;
     private StreamReader? _reader;
@@ -63,10 +62,12 @@ public sealed class AprsIsClient : IFrameLink
         {
             try
             {
-                await ConnectToAsync(server, ct);
+                string? loginFilter = await ConnectToAsync(server, ct);
                 SetState(FrameLinkState.Connected);
                 _readLoopCts = new CancellationTokenSource();
                 _readLoopTask = Task.Run(() => ReadLoopAsync(_readLoopCts.Token));
+                if (_filter != loginFilter)
+                    await SetFilterAsync(_filter, ct);   // changed while the login was under way
                 return;
             }
             catch (Exception ex)
@@ -88,7 +89,8 @@ public sealed class AprsIsClient : IFrameLink
                 yield return s;
     }
 
-    private async Task ConnectToAsync(string server, CancellationToken ct)
+    /// <summary>Logs in to one server; returns the filter that went with the login line.</summary>
+    private async Task<string?> ConnectToAsync(string server, CancellationToken ct)
     {
         Log?.Invoke($"Connexion à {server}:{_port}…");
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -101,7 +103,8 @@ public sealed class AprsIsClient : IFrameLink
         _reader = new StreamReader(stream, Encoding.Latin1);
         _writer = new StreamWriter(stream, Encoding.Latin1) { NewLine = "\r\n", AutoFlush = true };
 
-        string filterClause = string.IsNullOrWhiteSpace(_filter) ? "" : $" filter {_filter}";
+        string? filter = _filter;
+        string filterClause = string.IsNullOrWhiteSpace(filter) ? "" : $" filter {filter}";
         await _writer.WriteLineAsync($"user {_callsign} pass {_passcode} vers APRS_Live 0.1{filterClause}");
 
         var readTask = _reader.ReadLineAsync(timeoutCts.Token).AsTask();
@@ -111,6 +114,24 @@ public sealed class AprsIsClient : IFrameLink
             throw new IOException("Pas de réponse du serveur.");
 
         Log?.Invoke(response);
+        return filter;
+    }
+
+    /// <summary>
+    /// Replaces the filter: sent at once on an open session with the
+    /// <c>#filter</c> command (aprsc and javAPRSSrvr answer
+    /// <c># filter … active</c>), no reconnection needed, and used for the
+    /// next login in any case. Returns whether it went to the server now.
+    /// </summary>
+    public async Task<bool> SetFilterAsync(string? filter, CancellationToken ct = default)
+    {
+        _filter = filter;
+        var writer = _writer;
+        if (writer is null || State != FrameLinkState.Connected || string.IsNullOrWhiteSpace(filter))
+            return false;
+
+        await writer.WriteLineAsync($"#filter {filter}".AsMemory(), ct);
+        return true;
     }
 
     private async Task ReadLoopAsync(CancellationToken ct)
@@ -210,9 +231,9 @@ public sealed class AprsIsClient : IFrameLink
         await writer.WriteLineAsync(tnc2Line.AsMemory(), ct);
     }
 
-    /// <summary>Builds the APRS-IS range filter clause for a centre point and radius, e.g. <c>r/49.66/3.31/100</c>.</summary>
+    /// <summary>Builds the APRS-IS range filter clause for a centre point and radius, e.g. <c>r/49.6597/3.3139/100</c>.</summary>
     public static string BuildRangeFilter(double lat, double lon, int radiusKm) =>
-        string.Create(CultureInfo.InvariantCulture, $"r/{lat:0.###}/{lon:0.###}/{radiusKm}");
+        new AprsIsRange(lat, lon, radiusKm).ToFilter();
 
     private void SetState(FrameLinkState s)
     {

@@ -10,6 +10,7 @@ using AprsLive.Core.Links;
 using AprsLive.Core.Messaging;
 using AprsLive.Core.Settings;
 using AprsLive.Core.Stations;
+using AprsLive.Core.Tnc;
 
 namespace AprsLive.App.ViewModels;
 
@@ -103,6 +104,8 @@ public partial class MainViewModel : ViewModelBase
         Station = new StationViewModel(_settings, LinkA, LinkB, AprsIs, _stationRegistry);
         Stations = new StationsViewModel(_stationRegistry, _settings);
         Station.Saved += Stations.OnStationSettingsSaved;
+        Station.Saved += AprsIs.OnStationSettingsSaved;
+        AprsIs.RangeChanged += ForgetInternetStationsOutside;
         Digi = new DigiViewModel(_settings, LinkA, LinkB);
         Messages = new MessagesViewModel(_settings, LinkA, LinkB, AprsIs, _messageCenter);
         Objects = new ObjectsViewModel(_settings, LinkA, LinkB, _stationRegistry);
@@ -211,6 +214,20 @@ public partial class MainViewModel : ViewModelBase
         };
         _stationRegistry.Restore(StationStore.Load().Where(s => !s.IsLocal || ours.Contains(s.Callsign)));
         RemoveExpiredStations();
+        if (AprsIs.Range is { } range)
+            ForgetInternetStationsOutside(range);
+    }
+
+    /// <summary>
+    /// Drops the stations known only by Internet that lie outside the APRS-IS
+    /// receive zone — those saved while it was wider, or received before the
+    /// server applied a smaller radius. Stations heard on radio stay.
+    /// </summary>
+    private void ForgetInternetStationsOutside(AprsIsRange range)
+    {
+        int removed = _stationRegistry.RemoveInternetOnly(range.Contains);
+        if (removed > 0)
+            AprsIs.AppendLog($"{removed} station(s) reçue(s) par Internet hors de la zone de {range.RadiusKm} km retirée(s) de la liste.");
     }
 
     private void SaveStations()
@@ -281,7 +298,13 @@ public partial class MainViewModel : ViewModelBase
             AprsIs.GateFromRf(ax25);
 
         var packet = AprsParser.Parse(frame);
-        _stationRegistry.Apply(packet, origin, channel);
+        // The server filter only covers the APRS-IS link, and only once applied:
+        // positions received by Internet outside the zone stay off the list.
+        bool outsideZone = origin == PacketOrigin.Internet
+            && packet.Latitude is { } lat && packet.Longitude is { } lon
+            && AprsIs.Range is { } zone && !zone.Contains(lat, lon);
+        if (!outsideZone)
+            _stationRegistry.Apply(packet, origin, channel);
         Coverage.Record(packet, origin);
         _messageCenter.ApplyIncoming(packet, _settings.Station.Callsign);
     }

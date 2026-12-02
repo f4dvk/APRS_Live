@@ -111,6 +111,24 @@ public partial class AprsIsViewModel : ViewModelBase
     [ObservableProperty]
     private int _filterRadiusKm;
 
+    /// <summary>
+    /// The receive zone (Station tab position + radius), or <c>null</c> while
+    /// the station has no position. Packets with a position received by
+    /// Internet outside it don't go to the station list.
+    /// </summary>
+    public AprsIsRange? Range =>
+        _appSettings.Station.Latitude is { } lat && _appSettings.Station.Longitude is { } lon
+            ? new AprsIsRange(lat, lon, Math.Max(1, FilterRadiusKm))
+            : null;
+
+    /// <summary>The zone in force changed (radius or station position): stations outside it are to be forgotten.</summary>
+    public event Action<AprsIsRange>? RangeChanged;
+
+    // The zone last applied, and a short delay so that spinning the radius
+    // sends one #filter to the server, not one per step.
+    private AprsIsRange? _appliedRange;
+    private readonly DispatcherTimer _rangeDebounce = new() { Interval = TimeSpan.FromSeconds(1) };
+
     /// <summary>The filter centre, read-only display — always the Station tab's position.</summary>
     public string FilterCentreText =>
         _appSettings.Station.Latitude is { } lat && _appSettings.Station.Longitude is { } lon
@@ -139,6 +157,52 @@ public partial class AprsIsViewModel : ViewModelBase
         _iGateEnabled = _settings.IGateEnabled;
         _beaconIntervalMinutes = _settings.BeaconIntervalMinutes;
         _rxHangTimer.Tick += (_, _) => { _rxHangTimer.Stop(); RxActive = false; };
+        _appliedRange = Range;
+        _rangeDebounce.Tick += async (_, _) =>
+        {
+            _rangeDebounce.Stop();
+            await ApplyRangeAsync();
+        };
+    }
+
+    /// <summary>The station settings were saved: the zone centre may have moved.</summary>
+    public void OnStationSettingsSaved()
+    {
+        OnPropertyChanged(nameof(FilterCentreText));
+        ScheduleRangeUpdate();
+    }
+
+    private void ScheduleRangeUpdate()
+    {
+        _rangeDebounce.Stop();
+        _rangeDebounce.Start();
+    }
+
+    /// <summary>
+    /// Puts a new zone in force: forgets the stations now outside it and, when
+    /// connected, sends the new filter to the server right away — before this,
+    /// a new radius only counted from the next connection.
+    /// </summary>
+    private async Task ApplyRangeAsync()
+    {
+        if (Range is not { } range || range == _appliedRange)
+            return;
+        _appliedRange = range;
+        RangeChanged?.Invoke(range);
+
+        var link = _link;
+        if (link is null)
+            return;
+        string filter = range.ToFilter();
+        try
+        {
+            if (await link.SetFilterAsync(filter))
+                AppendLog($"Nouvelle zone envoyée au serveur : {filter}");
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Filtre non envoyé ({ex.Message}) : il servira à la prochaine connexion.");
+        }
     }
 
     // The tab has no "Enregistrer" button: every field is saved as soon as it changes.
@@ -147,7 +211,11 @@ public partial class AprsIsViewModel : ViewModelBase
     partial void OnSelectedServerChanged(string value) => SaveSettings();
     partial void OnPortChanged(int value) => SaveSettings();
     partial void OnConnectOnStartupChanged(bool value) => SaveSettings();
-    partial void OnFilterRadiusKmChanged(int value) => SaveSettings();
+    partial void OnFilterRadiusKmChanged(int value)
+    {
+        SaveSettings();
+        ScheduleRangeUpdate();
+    }
 
     /// <summary>A frame heard on a radio link: relayed to APRS-IS when the IGate is on, unless the gating rules exclude it (see <see cref="IGate"/>).</summary>
     public void GateFromRf(byte[] ax25)
@@ -215,7 +283,7 @@ public partial class AprsIsViewModel : ViewModelBase
             _wantConnected = false;
             return;
         }
-        if (_appSettings.Station.Latitude is not { } lat || _appSettings.Station.Longitude is not { } lon)
+        if (Range is not { } range)
         {
             StatusMessage = "Position de la station non définie (onglet Station).";
             _wantConnected = false;
@@ -227,8 +295,12 @@ public partial class AprsIsViewModel : ViewModelBase
         try
         {
             await DropLinkAsync();
-            string filter = AprsIsClient.BuildRangeFilter(lat, lon, FilterRadiusKm);
-            client = new AprsIsClient(callsign, Passcode, SelectedServer, Port, filter);
+            if (range != _appliedRange)
+            {
+                _appliedRange = range;
+                RangeChanged?.Invoke(range);
+            }
+            client = new AprsIsClient(callsign, Passcode, SelectedServer, Port, range.ToFilter());
             AttachLink(client);
             SaveSettings();
             await client.ConnectAsync();
@@ -400,7 +472,7 @@ public partial class AprsIsViewModel : ViewModelBase
         AppendLog($"{ax25.Length} octets reçus.");
     }
 
-    private void AppendLog(string line) =>
+    public void AppendLog(string line) =>
         Dispatcher.UIThread.Post(() =>
         {
             LogLines.Add($"{DateTime.Now:HH:mm:ss} {line}");

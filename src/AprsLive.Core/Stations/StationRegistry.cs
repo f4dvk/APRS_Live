@@ -58,6 +58,30 @@ public sealed class StationRegistry
         return stale.Count;
     }
 
+    /// <summary>
+    /// Forgets the stations known only through the Internet — never heard on
+    /// a radio channel, not ours — whose last position fails <paramref name="keep"/>
+    /// (latitude, longitude): after the APRS-IS receive zone shrank, or for
+    /// stations saved while it was wider. Returns how many were removed.
+    /// </summary>
+    public int RemoveInternetOnly(Func<double, double, bool> keep)
+    {
+        var outside = _stations
+            .Where(kv => IsInternetOnly(kv.Value)
+                && kv.Value.Latitude is { } lat && kv.Value.Longitude is { } lon && !keep(lat, lon))
+            .Select(kv => kv.Key)
+            .ToList();
+        foreach (var key in outside)
+            _stations.Remove(key);
+        if (outside.Count > 0)
+            StationsChanged?.Invoke();
+        return outside.Count;
+    }
+
+    private static bool IsInternetOnly(HeardStation s) =>
+        !s.IsLocal && s.LastRoute == StationRoute.Internet
+        && s.LastRfPath is null && s.LastHeardDirect is null && s.Tnc1 is null && s.Tnc2 is null;
+
     public IReadOnlyCollection<HeardStation> Stations => _stations.Values;
 
     /// <summary>The station (or object) heard under this name, if any.</summary>
